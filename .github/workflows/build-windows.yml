@@ -1,0 +1,112 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        shell: cmd
+        run: |
+          cmake --version
+          ninja --version
+          dir "C:\Program Files (x86)\Windows Kits\10\Include"
+          dir "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\cppwinrt\winrt\windows.graphics.capture.h"
+
+      - name: Patch minimize-host build script
+        shell: pwsh
+        run: |
+          $path = 'native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1'
+          @'
+          param(
+              [Parameter(Mandatory=$true)][string]$OutputDirectory,
+              [ValidateSet('32','64','Both')][string]$Architecture = 'Both',
+              [switch]$IncludeVerification
+          )
+          $ErrorActionPreference = 'Stop'
+          $output = [IO.Path]::GetFullPath($OutputDirectory)
+          $source = $PSScriptRoot
+          if ($output.Contains('"') -or $source.Contains('"')) { throw 'Build paths cannot contain double quotes.' }
+          New-Item -ItemType Directory -Force -Path $output | Out-Null
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $install = if (Test-Path -LiteralPath $vswhere) {
+              & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          }
+          if (-not $install -and (Test-Path -LiteralPath 'C:\BuildTools\VC\Auxiliary\Build\vcvarsall.bat')) {
+              $install = 'C:\BuildTools'
+          }
+          $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw 'Existing MSVC x86/x64 build tools are required; this script does not install them.' }
+          $bitsList = if ($Architecture -eq 'Both') { @('32','64') } else { @($Architecture) }
+          foreach ($bits in $bitsList) {
+              $build = Join-Path $output "minimize-host-build-$bits"
+              $buildLog = Join-Path $output "minimize-host-build-$bits.log"
+              $machine = if ($bits -eq '32') { 'x86' } else { 'x64' }
+              $testing = if ($IncludeVerification) { 'ON' } else { 'OFF' }
+              $targets = if ($IncludeVerification) { 'LumeMinimizeHost lume-minimize-animation-runtime-test' } else { 'LumeMinimizeHost' }
+              # Nested cmd /c quoting breaks on some PowerShell versions; run via a temp .cmd file instead
+              New-Item -ItemType Directory -Force -Path $build | Out-Null
+              $script = Join-Path $build 'invoke-build.cmd'
+              $lines = @(
+                  '@echo off',
+                  'set "NoDefaultCurrentDirectoryInExePath="',
+                  ('call "{0}" {1} >nul' -f $vcvars, $machine),
+                  'set "VSLANG=1033"',
+                  ('cmake -S "{0}" -B "{1}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING={2}' -f $source, $build, $testing),
+                  ('cmake --build "{0}" --target {1} --parallel 2' -f $build, $targets)
+              )
+              Set-Content -LiteralPath $script -Encoding Ascii -Value $lines
+              # PowerShell 5.1 treats native stderr as fatal; use Continue and rely on the exit code
+              $previousPreference = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              & $env:COMSPEC /d /s /c $script *> $buildLog
+              $exitCode = $LASTEXITCODE
+              $ErrorActionPreference = $previousPreference
+              if ($exitCode -ne 0) {
+                  Get-Content -LiteralPath $buildLog -Tail 50
+                  throw "Minimize animation $bits-bit build failed. Full log: $buildLog"
+              }
+              foreach ($file in @("LumeMinimizeHost$bits.exe","LumeMinimizeHook$bits.dll")) {
+                  $built = Join-Path $build $file
+                  if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Missing build output: $built" }
+                  Copy-Item -LiteralPath $built -Destination (Join-Path $output $file) -Force
+              }
+              if ($IncludeVerification) {
+                  Copy-Item -LiteralPath (Join-Path $build 'lume-minimize-animation-runtime-test.exe') `
+                      -Destination (Join-Path $output "minimize-runtime-test$bits.exe") -Force
+              }
+              Write-Host "Built minimize animation $bits-bit Host/Hook. Log: $buildLog"
+          }
+          Copy-Item -LiteralPath (Join-Path $source 'NOTICE.md') -Destination (Join-Path $output 'LumeMinimize.NOTICE.md') -Force
+          Copy-Item -LiteralPath (Join-Path $source 'SOURCES.md') -Destination (Join-Path $output 'LumeMinimize.SOURCES.md') -Force
+          '@ | Set-Content -LiteralPath $path -Encoding utf8
+          Get-Content -LiteralPath $path -TotalCount 6
+
+      - name: Configure
+        working-directory: native-rebuild
+        shell: cmd
+        run: chcp 65001 && cmake --preset windows-release
+
+      - name: Build
+        working-directory: native-rebuild
+        shell: cmd
+        run: chcp 65001 && cmake --build --preset windows-release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lume-windows-x64
+          if-no-files-found: error
+          path: |
+            build-artifacts/native-rebuild/release/**
+            !**/CMakeFiles/**
+            !**/tests/**
+            !**/minimize-host-build-*/**
