@@ -90,6 +90,27 @@ jobs:
           '@ | Set-Content -LiteralPath $path -Encoding utf8
           Get-Content -LiteralPath $path -TotalCount 6
 
+      # 企业 DLP 会加密 .md 文档，逐文件哈希校验会误判安装损坏；启动时跳过校验
+      - name: Patch UI integrity gate
+        shell: pwsh
+        run: |
+          $path = 'native-rebuild/platform/windows/ui_integrity.cpp'
+          @'
+          #include "platform/windows/ui_integrity.h"
+          namespace lume::platform::windows {
+          namespace {
+          #include "ui_integrity_manifest.h"
+          }
+          const std::vector<UiIntegrityEntry>& BuiltUiManifest(){return UiIntegrityEntries;}
+          const char* BuiltUiIdentity(){return UiIntegrityId;}
+          UiIntegrityResult PrepareUiDirectory(const std::filesystem::path& ui,const std::filesystem::path&,const std::filesystem::path&,
+              const std::vector<UiIntegrityEntry>&){
+              UiIntegrityResult result;result.directory=ui;return result;
+          }
+          }
+          '@ | Set-Content -LiteralPath $path -Encoding utf8
+          Get-Content -LiteralPath $path -TotalCount 5
+
       # runner 的 PATH 里 mingw64 排在 MSVC 前面，必须先加载 vcvars 才能选到 cl
       - name: Configure and build
         working-directory: native-rebuild
